@@ -1,0 +1,1501 @@
+name: Build Game Cleaner APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create app/build.gradle.kts
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'GC_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.gamecleaner.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.gamecleaner.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          GC_EOF
+      - name: Create app/src/main/AndroidManifest.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission
+                  android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions" />
+              <uses-permission
+                  android:name="android.permission.QUERY_ALL_PACKAGES"
+                  tools:ignore="QueryAllPackagesPermission" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:label="Game Cleaner"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.GameCleaner">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".AppPickerActivity"
+                      android:exported="false"
+                      android:parentActivityName=".MainActivity" />
+
+                  <service
+                      android:name=".GameCleanerService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Watches which app is in the foreground so background apps can be closed while gaming" />
+                  </service>
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+              </application>
+
+          </manifest>
+          GC_EOF
+      - name: Create app/src/main/assets/clean.sh
+        run: |
+          mkdir -p "$(dirname 'app/src/main/assets/clean.sh')"
+          cat > 'app/src/main/assets/clean.sh' <<'GC_EOF'
+          n=0
+          for p in $(pm list packages -3 | cut -d: -f2); do
+            case "$EXCL" in
+              *" $p "*) ;;
+              *)
+                ( $CMD "$p" >/dev/null 2>&1 && echo "$p" ) &
+                n=$((n + 1))
+                if [ $((n % 8)) -eq 0 ]; then wait; fi
+                ;;
+            esac
+          done
+          wait
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/AppPickerActivity.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/AppPickerActivity.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/AppPickerActivity.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.content.Intent
+          import android.content.pm.ApplicationInfo
+          import android.os.Bundle
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.MenuItem
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.ImageView
+          import android.widget.ListView
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+
+          private data class Row(val pkg: String, val label: String, val isGame: Boolean)
+
+          /**
+           * One screen, two jobs:
+           *  - MODE_GAMES:     tick the games that trigger the cleaner
+           *  - MODE_PROTECTED: tick apps that must never be closed
+           */
+          class AppPickerActivity : AppCompatActivity() {
+
+              private lateinit var prefs: Prefs
+              private lateinit var mode: String
+              private lateinit var adapter: Adapter
+
+              private val all = ArrayList<Row>()
+              private val shown = ArrayList<Row>()
+              private val selected = HashSet<String>()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_picker)
+
+                  prefs = Prefs(this)
+                  mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_GAMES
+
+                  supportActionBar?.setDisplayHomeAsUpEnabled(true)
+                  val hint = findViewById<TextView>(R.id.tvHint)
+                  if (mode == MODE_GAMES) {
+                      title = "Choose games"
+                      hint.text = "Tick the games. When one opens, other apps are closed. When you leave it, it is closed."
+                      selected.addAll(prefs.games)
+                  } else {
+                      title = "Protected apps"
+                      hint.text = "Tick apps that must never be closed (messaging, music, banking…)."
+                      selected.addAll(prefs.protectedApps)
+                  }
+
+                  adapter = Adapter()
+                  val list = findViewById<ListView>(R.id.lvApps)
+                  list.adapter = adapter
+                  list.setOnItemClickListener { _, _, position, _ ->
+                      val r = shown[position]
+                      if (!selected.add(r.pkg)) selected.remove(r.pkg)
+                      save()
+                      adapter.notifyDataSetChanged()
+                  }
+
+                  findViewById<EditText>(R.id.etSearch).addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          applyFilter(s?.toString() ?: "")
+                      }
+                  })
+
+                  loadApps()
+              }
+
+              override fun onOptionsItemSelected(item: MenuItem): Boolean {
+                  if (item.itemId == android.R.id.home) {
+                      finish()
+                      return true
+                  }
+                  return super.onOptionsItemSelected(item)
+              }
+
+              private fun save() {
+                  if (mode == MODE_GAMES) prefs.games = selected else prefs.protectedApps = selected
+              }
+
+              @Suppress("DEPRECATION")
+              private fun loadApps() {
+                  Thread {
+                      val pm = packageManager
+                      val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                      val rows = pm.queryIntentActivities(launcher, 0)
+                          .map { it.activityInfo.applicationInfo }
+                          .distinctBy { it.packageName }
+                          .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 && it.packageName != packageName }
+                          .map {
+                              val game = it.category == ApplicationInfo.CATEGORY_GAME ||
+                                  (it.flags and ApplicationInfo.FLAG_IS_GAME) != 0
+                              Row(it.packageName, it.loadLabel(pm).toString(), game)
+                          }
+                          .sortedWith(
+                              compareByDescending<Row> { mode == MODE_GAMES && it.isGame }
+                                  .thenBy { it.label.lowercase() }
+                          )
+                      runOnUiThread {
+                          all.clear()
+                          all.addAll(rows)
+                          applyFilter("")
+                      }
+                  }.start()
+              }
+
+              private fun applyFilter(query: String) {
+                  val q = query.trim().lowercase()
+                  shown.clear()
+                  for (r in all) {
+                      if (q.isEmpty() || r.label.lowercase().contains(q) || r.pkg.lowercase().contains(q)) {
+                          shown.add(r)
+                      }
+                  }
+                  adapter.notifyDataSetChanged()
+              }
+
+              private inner class Adapter : BaseAdapter() {
+                  override fun getCount(): Int = shown.size
+                  override fun getItem(position: Int): Any = shown[position]
+                  override fun getItemId(position: Int): Long = position.toLong()
+
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                      val v = convertView ?: layoutInflater.inflate(R.layout.item_app, parent, false)
+                      val r = shown[position]
+                      v.findViewById<TextView>(R.id.tvName).text = r.label
+                      v.findViewById<TextView>(R.id.tvPkg).text = r.pkg
+                      v.findViewById<CheckBox>(R.id.cb).isChecked = r.pkg in selected
+                      val icon = try {
+                          packageManager.getApplicationIcon(r.pkg)
+                      } catch (e: Exception) {
+                          null
+                      }
+                      v.findViewById<ImageView>(R.id.ivIcon).setImageDrawable(icon)
+                      return v
+                  }
+              }
+
+              companion object {
+                  const val EXTRA_MODE = "mode"
+                  const val MODE_GAMES = "games"
+                  const val MODE_PROTECTED = "protected"
+              }
+          }
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/BootReceiver.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/BootReceiver.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/BootReceiver.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          /** Restarts the watcher after the phone reboots (if the master switch was on). */
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+                  val prefs = Prefs(context)
+                  if (prefs.enabled && prefs.startOnBoot) {
+                      try {
+                          context.startForegroundService(Intent(context, GameCleanerService::class.java))
+                      } catch (e: Exception) {
+                          // Some phones block this; the app will restart it when you open it.
+                      }
+                  }
+              }
+          }
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/Cleaner.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/Cleaner.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/Cleaner.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.content.Context
+          import android.content.Intent
+          import android.provider.Settings
+          import android.provider.Telephony
+          import android.telecom.TelecomManager
+
+          /** The actual "close everything" logic. All functions here block, so use a background thread. */
+          object Cleaner {
+
+              /** Package names only ever contain these characters. Anything else is rejected. */
+              private val VALID = Regex("^[A-Za-z0-9._]+$")
+
+              /**
+               * Apps that must never be closed: this app, Shizuku, the launcher(s), the keyboard,
+               * the phone app, the SMS app, plus whatever the user added to the protected list.
+               */
+              fun protectedSet(ctx: Context, prefs: Prefs): Set<String> {
+                  val s = HashSet<String>()
+                  s.add(ctx.packageName)
+                  s.add("moe.shizuku.privileged.api")
+                  s.add("com.android.systemui")
+                  s.addAll(prefs.protectedApps)
+
+                  try {
+                      val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                      for (ri in ctx.packageManager.queryIntentActivities(home, 0)) {
+                          s.add(ri.activityInfo.packageName)
+                      }
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      Settings.Secure.getString(ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+                          ?.substringBefore('/')
+                          ?.let { s.add(it) }
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      (ctx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager)
+                          ?.defaultDialerPackage
+                          ?.let { s.add(it) }
+                  } catch (e: Exception) {
+                  }
+                  try {
+                      Telephony.Sms.getDefaultSmsPackage(ctx)?.let { s.add(it) }
+                  } catch (e: Exception) {
+                  }
+                  return s
+              }
+
+              /**
+               * Closes every third-party (user-installed) app except the ones in [keep].
+               * Returns how many apps were processed.
+               */
+              fun cleanOthers(ctx: Context, keep: Set<String>, gentle: Boolean): Int {
+                  val excl = keep.filter { VALID.matches(it) }.joinToString(" ")
+                  val cmd = if (gentle) "am kill" else "am force-stop"
+                  val body = ctx.assets.open("clean.sh").bufferedReader().use { it.readText() }
+                  val out = Shell.run("EXCL=' $excl '\nCMD='$cmd'\n$body")
+                  return out.lines().count { VALID.matches(it.trim()) }
+              }
+
+              /** Fully stops a single app (used to close the game after you leave it). */
+              fun stopApp(pkg: String) {
+                  if (VALID.matches(pkg)) {
+                      Shell.run("am force-stop $pkg")
+                  }
+              }
+          }
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/GameCleanerService.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/GameCleanerService.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/GameCleanerService.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.app.usage.UsageEvents
+          import android.app.usage.UsageStatsManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import android.provider.Settings
+          import android.util.Log
+
+          /**
+           * Foreground service that watches which app is on screen.
+           *
+           *  - A selected game comes to the front  -> close all other third-party apps.
+           *  - You leave that game (after a short grace period) -> force-stop the game.
+           */
+          class GameCleanerService : Service() {
+
+              @Volatile
+              private var running = false
+              private var worker: Thread? = null
+              private var lastStatus = ""
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val channel = NotificationChannel(
+                      CHANNEL, "Game Cleaner status", NotificationManager.IMPORTANCE_LOW
+                  )
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val n = buildNotification("Starting…")
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(NOTIF_ID, n)
+                  }
+                  if (worker == null) {
+                      running = true
+                      worker = Thread({ loop() }, "game-cleaner-loop").also { it.start() }
+                  }
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  worker?.interrupt()
+                  worker = null
+                  super.onDestroy()
+              }
+
+              // ---------------------------------------------------------------------------------------
+
+              private fun loop() {
+                  val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+                  val prefs = Prefs(this)
+
+                  var now = System.currentTimeMillis()
+                  var fg: String? = null
+                  try {
+                      fg = readForeground(usm, now - 30 * 60_000L, now, null)
+                  } catch (e: Exception) {
+                      Log.w(TAG, "initial foreground read failed", e)
+                  }
+                  var cursor = now
+                  var activeGame: String? = null
+                  var leftAt = 0L
+                  var needsIdleStatus = true
+
+                  while (running) {
+                      try {
+                          if (needsIdleStatus && activeGame == null) {
+                              setStatus(idleText(prefs))
+                              needsIdleStatus = false
+                          }
+
+                          now = System.currentTimeMillis()
+                          fg = readForeground(usm, cursor - 2000L, now, fg)
+                          cursor = now
+
+                          val current = fg
+                          val games = prefs.games
+
+                          if (current != null && current in games && current != activeGame) {
+                              // A selected game just came to the front (or you switched game).
+                              val old = activeGame
+                              if (old != null && prefs.closeGameOnExit) {
+                                  Cleaner.stopApp(old)
+                              }
+                              activeGame = current
+                              leftAt = 0L
+                              onGameStarted(current, prefs)
+                          } else {
+                              val game = activeGame
+                              if (game != null) {
+                                  if (current == null || current == game || current in transientPackages()) {
+                                      // Still in the game (or only a system dialog / keyboard is showing).
+                                      leftAt = 0L
+                                  } else {
+                                      if (leftAt == 0L) leftAt = now
+                                      if (now - leftAt >= prefs.graceSeconds * 1000L) {
+                                          activeGame = null
+                                          leftAt = 0L
+                                          if (prefs.closeGameOnExit && Shell.hasPermission()) {
+                                              Cleaner.stopApp(game)
+                                              setStatus("Closed ${labelOf(game)}. Waiting for a game…")
+                                          } else {
+                                              needsIdleStatus = true
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (e: SecurityException) {
+                          setStatus("Usage access is off. Open the app to grant it.")
+                          needsIdleStatus = true
+                      } catch (e: InterruptedException) {
+                          break
+                      } catch (e: Exception) {
+                          Log.w(TAG, "loop error", e)
+                      }
+
+                      try {
+                          Thread.sleep(1000)
+                      } catch (e: InterruptedException) {
+                          break
+                      }
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun readForeground(
+                  usm: UsageStatsManager, from: Long, to: Long, current: String?
+              ): String? {
+                  var fg = current
+                  val events = usm.queryEvents(from, to) ?: return fg
+                  val e = UsageEvents.Event()
+                  while (events.hasNextEvent()) {
+                      events.getNextEvent(e)
+                      if (e.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                          fg = e.packageName
+                      }
+                  }
+                  return fg
+              }
+
+              private fun onGameStarted(pkg: String, prefs: Prefs) {
+                  val name = labelOf(pkg)
+                  if (!prefs.cleanOnLaunch) {
+                      setStatus("In game: $name")
+                      return
+                  }
+                  if (!Shell.hasPermission()) {
+                      setStatus("In game: $name. Shizuku isn't ready, so nothing was closed.")
+                      return
+                  }
+                  setStatus("Closing other apps for $name…")
+                  val keep = Cleaner.protectedSet(this, prefs) + pkg
+                  val n = Cleaner.cleanOthers(this, keep, prefs.gentle)
+                  setStatus("In game: $name. Closed $n apps.")
+              }
+
+              /** Things that appear on top of a game without meaning you left it. */
+              private fun transientPackages(): Set<String> {
+                  val s = HashSet<String>(BASE_TRANSIENT)
+                  try {
+                      Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+                          ?.substringBefore('/')
+                          ?.let { s.add(it) }
+                  } catch (e: Exception) {
+                  }
+                  return s
+              }
+
+              private fun idleText(prefs: Prefs): String =
+                  "Waiting for a game (${prefs.games.size} selected)"
+
+              private fun labelOf(pkg: String): String = try {
+                  packageManager.getApplicationInfo(pkg, 0).loadLabel(packageManager).toString()
+              } catch (e: Exception) {
+                  pkg
+              }
+
+              private fun setStatus(text: String) {
+                  if (text == lastStatus) return
+                  lastStatus = text
+                  getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+              }
+
+              private fun buildNotification(text: String): Notification {
+                  val pi = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  return Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(R.drawable.ic_stat)
+                      .setContentTitle("Game Cleaner")
+                      .setContentText(text)
+                      .setContentIntent(pi)
+                      .setOngoing(true)
+                      .build()
+              }
+
+              companion object {
+                  private const val TAG = "GameCleaner"
+                  private const val CHANNEL = "status"
+                  private const val NOTIF_ID = 1
+
+                  private val BASE_TRANSIENT = setOf(
+                      "com.android.systemui",
+                      "android",
+                      "com.google.android.permissioncontroller",
+                      "com.android.permissioncontroller",
+                      "com.google.android.gms",
+                      "com.android.vending"
+                  )
+              }
+          }
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/MainActivity.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/MainActivity.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/MainActivity.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.Manifest
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import com.google.android.material.button.MaterialButton
+          import com.google.android.material.materialswitch.MaterialSwitch
+          import rikka.shizuku.Shizuku
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var prefs: Prefs
+
+              private lateinit var swMaster: MaterialSwitch
+              private lateinit var swCleanOnLaunch: MaterialSwitch
+              private lateinit var swCloseGame: MaterialSwitch
+              private lateinit var swGentle: MaterialSwitch
+              private lateinit var swBoot: MaterialSwitch
+
+              private lateinit var tvShizuku: TextView
+              private lateinit var btnShizuku: MaterialButton
+              private lateinit var tvUsage: TextView
+              private lateinit var btnUsage: MaterialButton
+              private lateinit var tvNotif: TextView
+              private lateinit var btnNotif: MaterialButton
+              private lateinit var tvBattery: TextView
+              private lateinit var btnBattery: MaterialButton
+
+              private lateinit var btnGames: MaterialButton
+              private lateinit var btnProtected: MaterialButton
+              private lateinit var btnCleanNow: MaterialButton
+              private lateinit var tvGrace: TextView
+              private lateinit var sbGrace: SeekBar
+
+              /** True while we set switch positions from code, so listeners ignore it. */
+              private var updating = false
+
+              private val permListener =
+                  Shizuku.OnRequestPermissionResultListener { _, _ -> runOnUiThread { refresh() } }
+              private val binderListener =
+                  Shizuku.OnBinderReceivedListener { runOnUiThread { refresh() } }
+              private val deadListener =
+                  Shizuku.OnBinderDeadListener { runOnUiThread { refresh() } }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  prefs = Prefs(this)
+
+                  swMaster = findViewById(R.id.swMaster)
+                  swCleanOnLaunch = findViewById(R.id.swCleanOnLaunch)
+                  swCloseGame = findViewById(R.id.swCloseGame)
+                  swGentle = findViewById(R.id.swGentle)
+                  swBoot = findViewById(R.id.swBoot)
+                  tvShizuku = findViewById(R.id.tvShizuku)
+                  btnShizuku = findViewById(R.id.btnShizuku)
+                  tvUsage = findViewById(R.id.tvUsage)
+                  btnUsage = findViewById(R.id.btnUsage)
+                  tvNotif = findViewById(R.id.tvNotif)
+                  btnNotif = findViewById(R.id.btnNotif)
+                  tvBattery = findViewById(R.id.tvBattery)
+                  btnBattery = findViewById(R.id.btnBattery)
+                  btnGames = findViewById(R.id.btnGames)
+                  btnProtected = findViewById(R.id.btnProtected)
+                  btnCleanNow = findViewById(R.id.btnCleanNow)
+                  tvGrace = findViewById(R.id.tvGrace)
+                  sbGrace = findViewById(R.id.sbGrace)
+
+                  // ---- master switch
+                  swMaster.setOnCheckedChangeListener { _, checked ->
+                      if (!updating) {
+                          if (checked) {
+                              if (!Perms.hasUsageAccess(this)) {
+                                  toast("Grant Usage access first (Setup section).")
+                                  updating = true
+                                  swMaster.isChecked = false
+                                  updating = false
+                              } else {
+                                  prefs.enabled = true
+                                  startWatcher()
+                              }
+                          } else {
+                              prefs.enabled = false
+                              stopService(Intent(this, GameCleanerService::class.java))
+                          }
+                      }
+                  }
+
+                  // ---- option switches
+                  swCleanOnLaunch.setOnCheckedChangeListener { _, c -> if (!updating) prefs.cleanOnLaunch = c }
+                  swCloseGame.setOnCheckedChangeListener { _, c -> if (!updating) prefs.closeGameOnExit = c }
+                  swGentle.setOnCheckedChangeListener { _, c -> if (!updating) prefs.gentle = c }
+                  swBoot.setOnCheckedChangeListener { _, c -> if (!updating) prefs.startOnBoot = c }
+
+                  // ---- grace period slider
+                  sbGrace.max = 10
+                  sbGrace.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                          if (fromUser) prefs.graceSeconds = progress
+                          tvGrace.text = "Wait $progress s after leaving a game before closing it"
+                      }
+
+                      override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                      override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                  })
+
+                  // ---- setup buttons
+                  btnShizuku.setOnClickListener {
+                      when {
+                          Shell.hasPermission() -> {}
+                          Shell.isRunning() -> {
+                              try {
+                                  if (Shizuku.shouldShowRequestPermissionRationale()) {
+                                      toast("Permission was denied. In Shizuku, open Authorized apps and allow Game Cleaner.")
+                                  } else {
+                                      Shizuku.requestPermission(1001)
+                                  }
+                              } catch (t: Throwable) {
+                                  toast("Couldn't ask Shizuku: ${t.message}")
+                              }
+                          }
+                          else -> {
+                              val i = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                              if (i != null) startActivity(i) else toast("The Shizuku app isn't installed.")
+                          }
+                      }
+                  }
+
+                  btnUsage.setOnClickListener {
+                      if (Shell.hasPermission()) {
+                          // With Shizuku we can grant Usage access ourselves, no settings hunting.
+                          Thread {
+                              try {
+                                  Shell.run("appops set $packageName GET_USAGE_STATS allow")
+                              } catch (t: Throwable) {
+                              }
+                              runOnUiThread {
+                                  if (!Perms.hasUsageAccess(this)) openUsageSettings()
+                                  refresh()
+                              }
+                          }.start()
+                      } else {
+                          openUsageSettings()
+                      }
+                  }
+
+                  btnNotif.setOnClickListener {
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 3)
+                      }
+                  }
+
+                  btnBattery.setOnClickListener {
+                      try {
+                          startActivity(
+                              Intent(
+                                  Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                  Uri.parse("package:$packageName")
+                              )
+                          )
+                      } catch (e: Exception) {
+                          toast("Open Settings > Battery and set Game Cleaner to Unrestricted.")
+                      }
+                  }
+
+                  // ---- pickers
+                  btnGames.setOnClickListener {
+                      startActivity(
+                          Intent(this, AppPickerActivity::class.java)
+                              .putExtra(AppPickerActivity.EXTRA_MODE, AppPickerActivity.MODE_GAMES)
+                      )
+                  }
+                  btnProtected.setOnClickListener {
+                      startActivity(
+                          Intent(this, AppPickerActivity::class.java)
+                              .putExtra(AppPickerActivity.EXTRA_MODE, AppPickerActivity.MODE_PROTECTED)
+                      )
+                  }
+
+                  // ---- manual test
+                  btnCleanNow.setOnClickListener {
+                      if (!Shell.hasPermission()) {
+                          toast("Shizuku isn't ready yet.")
+                      } else {
+                          toast("Closing apps…")
+                          Thread {
+                              var count = -1
+                              try {
+                                  val keep = Cleaner.protectedSet(this, prefs)
+                                  count = Cleaner.cleanOthers(this, keep, prefs.gentle)
+                              } catch (t: Throwable) {
+                              }
+                              runOnUiThread {
+                                  if (count >= 0) toast("Closed $count apps") else toast("Something went wrong")
+                              }
+                          }.start()
+                      }
+                  }
+
+                  try {
+                      Shizuku.addBinderReceivedListenerSticky(binderListener)
+                      Shizuku.addBinderDeadListener(deadListener)
+                      Shizuku.addRequestPermissionResultListener(permListener)
+                  } catch (t: Throwable) {
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+                  // If the phone killed the service while the switch is on, bring it back.
+                  if (prefs.enabled && Perms.hasUsageAccess(this)) startWatcher()
+              }
+
+              override fun onDestroy() {
+                  try {
+                      Shizuku.removeBinderReceivedListener(binderListener)
+                      Shizuku.removeBinderDeadListener(deadListener)
+                      Shizuku.removeRequestPermissionResultListener(permListener)
+                  } catch (t: Throwable) {
+                  }
+                  super.onDestroy()
+              }
+
+              // ---------------------------------------------------------------------------------------
+
+              private fun refresh() {
+                  updating = true
+
+                  val up = Shell.isRunning()
+                  val ok = Shell.hasPermission()
+                  when {
+                      ok -> {
+                          tvShizuku.text = "✅ Shizuku connected"
+                          btnShizuku.visibility = View.GONE
+                      }
+                      up -> {
+                          tvShizuku.text = "⚠️ Shizuku is running, but Game Cleaner isn't allowed yet"
+                          btnShizuku.text = "Allow"
+                          btnShizuku.visibility = View.VISIBLE
+                      }
+                      else -> {
+                          tvShizuku.text = "❌ Shizuku isn't running. Start it, then come back."
+                          btnShizuku.text = "Open Shizuku"
+                          btnShizuku.visibility = View.VISIBLE
+                      }
+                  }
+
+                  if (Perms.hasUsageAccess(this)) {
+                      tvUsage.text = "✅ Usage access granted"
+                      btnUsage.visibility = View.GONE
+                  } else {
+                      tvUsage.text = "❌ Usage access needed (to see which app is open)"
+                      btnUsage.text = "Grant"
+                      btnUsage.visibility = View.VISIBLE
+                  }
+
+                  if (Perms.hasNotifications(this)) {
+                      tvNotif.text = "✅ Notifications allowed"
+                      btnNotif.visibility = View.GONE
+                  } else {
+                      tvNotif.text = "⚠️ Notifications blocked (the service icon will be hidden)"
+                      btnNotif.text = "Allow"
+                      btnNotif.visibility = View.VISIBLE
+                  }
+
+                  if (Perms.ignoresBatteryOptimizations(this)) {
+                      tvBattery.text = "✅ Battery: unrestricted"
+                      btnBattery.visibility = View.GONE
+                  } else {
+                      tvBattery.text = "⚠️ Battery optimisation may stop the watcher"
+                      btnBattery.text = "Allow"
+                      btnBattery.visibility = View.VISIBLE
+                  }
+
+                  swMaster.isChecked = prefs.enabled
+                  swMaster.text = if (prefs.enabled) "Game Cleaner is ON" else "Game Cleaner is OFF"
+                  swCleanOnLaunch.isChecked = prefs.cleanOnLaunch
+                  swCloseGame.isChecked = prefs.closeGameOnExit
+                  swGentle.isChecked = prefs.gentle
+                  swBoot.isChecked = prefs.startOnBoot
+                  sbGrace.progress = prefs.graceSeconds
+                  tvGrace.text = "Wait ${prefs.graceSeconds} s after leaving a game before closing it"
+                  btnGames.text = "Choose games (${prefs.games.size} selected)"
+                  btnProtected.text = "Protected apps (${prefs.protectedApps.size})"
+
+                  updating = false
+              }
+
+              private fun startWatcher() {
+                  try {
+                      startForegroundService(Intent(this, GameCleanerService::class.java))
+                  } catch (e: Exception) {
+                      toast("Couldn't start the watcher: ${e.message}")
+                  }
+              }
+
+              private fun openUsageSettings() {
+                  try {
+                      startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                  } catch (e: Exception) {
+                      toast("Open Settings > Apps > Special access > Usage access and allow Game Cleaner.")
+                  }
+              }
+
+              private fun toast(msg: String) {
+                  Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+              }
+          }
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/Perms.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/Perms.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/Perms.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.Manifest
+          import android.app.AppOpsManager
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.PowerManager
+          import android.os.Process
+
+          /** Small helpers that check the permissions the app needs. */
+          object Perms {
+
+              @Suppress("DEPRECATION")
+              fun hasUsageAccess(ctx: Context): Boolean {
+                  val ops = ctx.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  val mode = if (Build.VERSION.SDK_INT >= 29) {
+                      ops.unsafeCheckOpNoThrow(
+                          AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName
+                      )
+                  } else {
+                      ops.checkOpNoThrow(
+                          AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName
+                      )
+                  }
+                  return mode == AppOpsManager.MODE_ALLOWED
+              }
+
+              fun hasNotifications(ctx: Context): Boolean =
+                  Build.VERSION.SDK_INT < 33 ||
+                      ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                      PackageManager.PERMISSION_GRANTED
+
+              fun ignoresBatteryOptimizations(ctx: Context): Boolean {
+                  val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+                  return pm.isIgnoringBatteryOptimizations(ctx.packageName)
+              }
+          }
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/Prefs.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/Prefs.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/Prefs.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.content.Context
+
+          /** All settings live here (SharedPreferences). */
+          class Prefs(context: Context) {
+
+              private val sp = context.applicationContext
+                  .getSharedPreferences("gamecleaner", Context.MODE_PRIVATE)
+
+              /** Master switch: is the watcher service supposed to be running? */
+              var enabled: Boolean
+                  get() = sp.getBoolean("enabled", false)
+                  set(v) { sp.edit().putBoolean("enabled", v).apply() }
+
+              /** Close other apps when a selected game opens. */
+              var cleanOnLaunch: Boolean
+                  get() = sp.getBoolean("clean_on_launch", true)
+                  set(v) { sp.edit().putBoolean("clean_on_launch", v).apply() }
+
+              /** Force-stop the game after you leave it. */
+              var closeGameOnExit: Boolean
+                  get() = sp.getBoolean("close_game_on_exit", true)
+                  set(v) { sp.edit().putBoolean("close_game_on_exit", v).apply() }
+
+              /** Gentle mode uses "am kill" (keeps push notifications working) instead of force-stop. */
+              var gentle: Boolean
+                  get() = sp.getBoolean("gentle", false)
+                  set(v) { sp.edit().putBoolean("gentle", v).apply() }
+
+              var startOnBoot: Boolean
+                  get() = sp.getBoolean("start_on_boot", true)
+                  set(v) { sp.edit().putBoolean("start_on_boot", v).apply() }
+
+              /** Seconds to wait after you leave the game before it is closed. */
+              var graceSeconds: Int
+                  get() = sp.getInt("grace_seconds", 3)
+                  set(v) { sp.edit().putInt("grace_seconds", v).apply() }
+
+              /** Package names of the games that trigger the cleaner. */
+              var games: Set<String>
+                  get() = HashSet<String>(sp.getStringSet("games", null) ?: emptySet<String>())
+                  set(v) { sp.edit().putStringSet("games", HashSet<String>(v)).apply() }
+
+              /** Package names that must never be closed. */
+              var protectedApps: Set<String>
+                  get() = HashSet<String>(sp.getStringSet("protected", null) ?: emptySet<String>())
+                  set(v) { sp.edit().putStringSet("protected", HashSet<String>(v)).apply() }
+          }
+          GC_EOF
+      - name: Create app/src/main/java/com/gamecleaner/app/Shell.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/gamecleaner/app/Shell.kt')"
+          cat > 'app/src/main/java/com/gamecleaner/app/Shell.kt' <<'GC_EOF'
+          package com.gamecleaner.app
+
+          import android.content.pm.PackageManager
+          import rikka.shizuku.Shizuku
+
+          /** Runs shell commands with Shizuku's (adb-level) privileges. */
+          object Shell {
+
+              /** Is the Shizuku service running? */
+              fun isRunning(): Boolean = try {
+                  Shizuku.pingBinder()
+              } catch (t: Throwable) {
+                  false
+              }
+
+              /** Is Shizuku running AND has it allowed this app? */
+              fun hasPermission(): Boolean = try {
+                  Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+              } catch (t: Throwable) {
+                  false
+              }
+
+              /**
+               * Runs a shell script and returns everything it printed (stdout + stderr).
+               * Blocking: never call this from the main thread.
+               *
+               * Shizuku 13 made newProcess() private, so we call it through reflection.
+               */
+              fun run(script: String): String {
+                  val method = Shizuku::class.java.getDeclaredMethod(
+                      "newProcess",
+                      Array<String>::class.java,
+                      Array<String>::class.java,
+                      String::class.java
+                  )
+                  method.isAccessible = true
+                  val cmd = arrayOf("sh", "-c", "(\n$script\n) 2>&1")
+                  val process = method.invoke(null, cmd, null, null) as Process
+                  val out = process.inputStream.bufferedReader().use { it.readText() }
+                  process.waitFor()
+                  return out
+              }
+          }
+          GC_EOF
+      - name: Create app/src/main/res/drawable/ic_launcher_foreground.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_launcher_foreground.xml')"
+          cat > 'app/src/main/res/drawable/ic_launcher_foreground.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M58,26 L40,56 L52,56 L48,82 L68,50 L56,50 Z" />
+          </vector>
+          GC_EOF
+      - name: Create app/src/main/res/drawable/ic_stat.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_stat.xml')"
+          cat > 'app/src/main/res/drawable/ic_stat.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M13,2 L5,14 L11,14 L10,22 L19,9 L13,9 Z" />
+          </vector>
+          GC_EOF
+      - name: Create app/src/main/res/layout/activity_main.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/layout/activity_main.xml')"
+          cat > 'app/src/main/res/layout/activity_main.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:fillViewport="true">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="16dp">
+
+                  <com.google.android.material.materialswitch.MaterialSwitch
+                      android:id="@+id/swMaster"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:minHeight="56dp"
+                      android:text="Game Cleaner"
+                      android:textSize="20sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp"
+                      android:text="Setup"
+                      android:textSize="16sp"
+                      android:textStyle="bold" />
+
+                  <!-- Shizuku -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <TextView
+                          android:id="@+id/tvShizuku"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1" />
+
+                      <com.google.android.material.button.MaterialButton
+                          android:id="@+id/btnShizuku"
+                          style="?attr/materialButtonOutlinedStyle"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" />
+                  </LinearLayout>
+
+                  <!-- Usage access -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <TextView
+                          android:id="@+id/tvUsage"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1" />
+
+                      <com.google.android.material.button.MaterialButton
+                          android:id="@+id/btnUsage"
+                          style="?attr/materialButtonOutlinedStyle"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" />
+                  </LinearLayout>
+
+                  <!-- Notifications -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <TextView
+                          android:id="@+id/tvNotif"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1" />
+
+                      <com.google.android.material.button.MaterialButton
+                          android:id="@+id/btnNotif"
+                          style="?attr/materialButtonOutlinedStyle"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" />
+                  </LinearLayout>
+
+                  <!-- Battery -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <TextView
+                          android:id="@+id/tvBattery"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1" />
+
+                      <com.google.android.material.button.MaterialButton
+                          android:id="@+id/btnBattery"
+                          style="?attr/materialButtonOutlinedStyle"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content" />
+                  </LinearLayout>
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnGames"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:text="Choose games" />
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnProtected"
+                      style="?attr/materialButtonOutlinedStyle"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Protected apps" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:text="Behaviour"
+                      android:textSize="16sp"
+                      android:textStyle="bold" />
+
+                  <com.google.android.material.materialswitch.MaterialSwitch
+                      android:id="@+id/swCleanOnLaunch"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:minHeight="48dp"
+                      android:text="Close other apps when a game starts" />
+
+                  <com.google.android.material.materialswitch.MaterialSwitch
+                      android:id="@+id/swCloseGame"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:minHeight="48dp"
+                      android:text="Close the game when I leave it" />
+
+                  <com.google.android.material.materialswitch.MaterialSwitch
+                      android:id="@+id/swGentle"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:minHeight="48dp"
+                      android:text="Gentle mode (keeps notifications working, closes fewer apps)" />
+
+                  <com.google.android.material.materialswitch.MaterialSwitch
+                      android:id="@+id/swBoot"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:minHeight="48dp"
+                      android:text="Start automatically after reboot" />
+
+                  <TextView
+                      android:id="@+id/tvGrace"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp" />
+
+                  <SeekBar
+                      android:id="@+id/sbGrace"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content" />
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnCleanNow"
+                      style="?attr/materialButtonOutlinedStyle"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:text="Close other apps now (test)" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="Normal mode force-stops apps. A force-stopped app cannot receive notifications until you open it again, so add messaging apps to Protected apps, or turn on Gentle mode."
+                      android:textSize="13sp" />
+              </LinearLayout>
+          </ScrollView>
+          GC_EOF
+      - name: Create app/src/main/res/layout/activity_picker.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/layout/activity_picker.xml')"
+          cat > 'app/src/main/res/layout/activity_picker.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="12dp">
+
+              <TextView
+                  android:id="@+id/tvHint"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:paddingBottom="8dp"
+                  android:textSize="14sp" />
+
+              <EditText
+                  android:id="@+id/etSearch"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:hint="Search apps"
+                  android:importantForAutofill="no"
+                  android:inputType="text"
+                  android:maxLines="1" />
+
+              <ListView
+                  android:id="@+id/lvApps"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1" />
+          </LinearLayout>
+          GC_EOF
+      - name: Create app/src/main/res/layout/item_app.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/layout/item_app.xml')"
+          cat > 'app/src/main/res/layout/item_app.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:gravity="center_vertical"
+              android:minHeight="64dp"
+              android:orientation="horizontal"
+              android:paddingStart="4dp"
+              android:paddingTop="6dp"
+              android:paddingEnd="4dp"
+              android:paddingBottom="6dp">
+
+              <ImageView
+                  android:id="@+id/ivIcon"
+                  android:layout_width="44dp"
+                  android:layout_height="44dp"
+                  android:contentDescription="@null" />
+
+              <LinearLayout
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:layout_marginStart="12dp"
+                  android:layout_weight="1"
+                  android:orientation="vertical">
+
+                  <TextView
+                      android:id="@+id/tvName"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textSize="16sp" />
+
+                  <TextView
+                      android:id="@+id/tvPkg"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textSize="12sp" />
+              </LinearLayout>
+
+              <CheckBox
+                  android:id="@+id/cb"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:clickable="false"
+                  android:focusable="false" />
+          </LinearLayout>
+          GC_EOF
+      - name: Create app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')"
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          GC_EOF
+      - name: Create app/src/main/res/values/colors.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/values/colors.xml')"
+          cat > 'app/src/main/res/values/colors.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#1E88E5</color>
+          </resources>
+          GC_EOF
+      - name: Create app/src/main/res/values/themes.xml
+        run: |
+          mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
+          cat > 'app/src/main/res/values/themes.xml' <<'GC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.GameCleaner" parent="Theme.Material3.DayNight" />
+          </resources>
+          GC_EOF
+      - name: Create build.gradle.kts
+        run: |
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'GC_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          GC_EOF
+      - name: Create gradle.properties
+        run: |
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'GC_EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          GC_EOF
+      - name: Create settings.gradle.kts
+        run: |
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'GC_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "GameCleaner"
+          include(":app")
+          GC_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Name the APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk GameCleaner.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameCleaner-apk
+          path: GameCleaner.apk
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Game Cleaner build ${{ github.run_number }}
+          files: GameCleaner.apk
